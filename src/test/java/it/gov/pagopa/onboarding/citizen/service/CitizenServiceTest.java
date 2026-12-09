@@ -1,9 +1,12 @@
 package it.gov.pagopa.onboarding.citizen.service;
 
+import com.mongodb.MongoException;
 import it.gov.pagopa.common.web.exception.ClientExceptionWithBody;
 import it.gov.pagopa.onboarding.citizen.configuration.ExceptionMap;
 import it.gov.pagopa.onboarding.citizen.connector.tpp.TppConnectorImpl;
 import it.gov.pagopa.onboarding.citizen.dto.CitizenConsentDTO;
+import it.gov.pagopa.onboarding.citizen.dto.EnrichedCitizenConsentDTO;
+import it.gov.pagopa.onboarding.citizen.dto.FiscalCodeSearchResult;
 import it.gov.pagopa.onboarding.citizen.dto.TppDTO;
 import it.gov.pagopa.onboarding.citizen.dto.TppIdList;
 import it.gov.pagopa.onboarding.citizen.dto.mapper.CitizenConsentObjectToDTOMapper;
@@ -14,14 +17,10 @@ import it.gov.pagopa.onboarding.citizen.model.ConsentDetails;
 import it.gov.pagopa.onboarding.citizen.model.mapper.CitizenConsentDTOToObjectMapper;
 import it.gov.pagopa.onboarding.citizen.repository.CitizenRepository;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
 import org.mockito.Mockito;
-import org.mockito.MockitoAnnotations;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.redisson.api.RBloomFilterReactive;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.ContextConfiguration;
@@ -34,6 +33,7 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -46,7 +46,8 @@ import static org.mockito.Mockito.when;
         BloomFilterServiceImpl.class,
         CitizenConsentObjectToDTOMapper.class,
         CitizenConsentDTOToObjectMapper.class,
-        ExceptionMap.class
+        ExceptionMap.class,
+        FiscalCodeSearchValidator.class
 })
 class CitizenServiceTest {
     @Autowired
@@ -65,6 +66,7 @@ class CitizenServiceTest {
     CitizenConsentObjectToDTOMapper dtoMapper;
 
     private static final String FISCAL_CODE = "fiscalCode";
+    private static final String COMPLETE_FISCAL_CODE = "RSSMRA85T10A562S";
     private static final String TPP_ID = "tppId";
     private static final String TPP_ID_2 = "tppId2";
     private static final boolean TPP_STATE = true;
@@ -232,6 +234,49 @@ class CitizenServiceTest {
     }
 
     @Test
+    void getTppEnabledList_ThrottledOnce_RetriesOnlyRead() {
+        AtomicInteger reads = new AtomicInteger();
+        when(citizenRepository.findByFiscalCode(FISCAL_CODE)).thenReturn(Mono.defer(() ->
+                reads.incrementAndGet() == 1
+                        ? Mono.error(new MongoException(16500, "RequestRateTooLarge"))
+                        : Mono.just(CITIZEN_CONSENT)));
+
+        StepVerifier.create(citizenService.getTppEnabledList(FISCAL_CODE))
+                .expectNextCount(1)
+                .verifyComplete();
+        assertEquals(2, reads.get());
+    }
+
+    @Test
+    void getTppEnabledList_ThrottlingExhausted_Returns429() {
+        AtomicInteger reads = new AtomicInteger();
+        when(citizenRepository.findByFiscalCode(FISCAL_CODE)).thenReturn(Mono.defer(() -> {
+            reads.incrementAndGet();
+            return Mono.error(new MongoException(16500, "RequestRateTooLarge"));
+        }));
+
+        StepVerifier.create(citizenService.getTppEnabledList(FISCAL_CODE))
+                .expectErrorMatches(error -> error instanceof ClientExceptionWithBody response
+                        && response.getHttpStatus().value() == 429)
+                .verify();
+        assertEquals(4, reads.get());
+    }
+
+    @Test
+    void getTppEnabledList_OtherMongoError_DoesNotRetry() {
+        AtomicInteger reads = new AtomicInteger();
+        when(citizenRepository.findByFiscalCode(FISCAL_CODE)).thenReturn(Mono.defer(() -> {
+            reads.incrementAndGet();
+            return Mono.error(new MongoException(42, "Other Mongo failure"));
+        }));
+
+        StepVerifier.create(citizenService.getTppEnabledList(FISCAL_CODE))
+                .expectError(MongoException.class)
+                .verify();
+        assertEquals(1, reads.get());
+    }
+
+    @Test
     void testGetTppEnabledList_Empty() {
         when(citizenRepository.findByFiscalCode(FISCAL_CODE)).thenReturn(Mono.empty());
 
@@ -304,6 +349,59 @@ class CitizenServiceTest {
         StepVerifier.create(citizenService.getCitizenConsentsListEnabled(FISCAL_CODE))
                 .expectErrorMatches(throwable -> throwable instanceof ClientExceptionWithBody &&
                         "Citizen consent not founded during get process ".equals(throwable.getMessage()))
+                .verify();
+    }
+
+    @Test
+    void searchCitizenConsents_NotFound() {
+        when(citizenRepository.findByFiscalCode(COMPLETE_FISCAL_CODE)).thenReturn(Mono.empty());
+
+        StepVerifier.create(citizenService.searchCitizenConsents(COMPLETE_FISCAL_CODE))
+                .expectErrorMatches(error -> error instanceof ClientExceptionWithBody
+                        && "CITIZEN_NOT_ONBOARDED".equals(((ClientExceptionWithBody) error).getCode()))
+                .verify();
+    }
+
+    @Test
+    void searchCitizenConsents_EnrichesEveryConsentWithTppDetails() {
+        LocalDateTime consentDate = LocalDateTime.of(2025, 10, 17, 13, 18, 37);
+        CitizenConsent citizenConsent = CitizenConsent.builder()
+                .fiscalCode(COMPLETE_FISCAL_CODE)
+                .consents(Map.of(TPP_ID, ConsentDetails.builder().tppState(true).tcDate(consentDate).build()))
+                .build();
+        TppDTO tpp = TppDTO.builder()
+                .tppId(TPP_ID)
+                .entityId("entity-123")
+                .businessName("Nome Azienda TPP")
+                .build();
+        when(citizenRepository.findByFiscalCode(COMPLETE_FISCAL_CODE)).thenReturn(Mono.just(citizenConsent));
+        when(tppConnector.get(TPP_ID)).thenReturn(Mono.just(tpp));
+
+        StepVerifier.create(citizenService.searchCitizenConsents(COMPLETE_FISCAL_CODE))
+                .assertNext(response -> {
+                    assertEquals(COMPLETE_FISCAL_CODE, response.getFiscalCode());
+                    EnrichedCitizenConsentDTO.EnrichedConsentDTO enriched = response.getConsents().get(TPP_ID);
+                    assertNotNull(enriched);
+                    assertTrue(enriched.getTppState());
+                    assertEquals(consentDate, enriched.getTcDate());
+                    assertEquals("entity-123", enriched.getEntityId());
+                    assertEquals("Nome Azienda TPP", enriched.getBusinessName());
+                })
+                .verifyComplete();
+    }
+
+    @Test
+    void searchCitizenConsents_TppConnectorFailureIsMappedToInternalError() {
+        CitizenConsent citizenConsent = CitizenConsent.builder()
+                .fiscalCode(COMPLETE_FISCAL_CODE)
+                .consents(Map.of(TPP_ID, ConsentDetails.builder().tppState(true).tcDate(LocalDateTime.now()).build()))
+                .build();
+        when(citizenRepository.findByFiscalCode(COMPLETE_FISCAL_CODE)).thenReturn(Mono.just(citizenConsent));
+        when(tppConnector.get(TPP_ID)).thenReturn(Mono.error(new RuntimeException("connector unavailable")));
+
+        StepVerifier.create(citizenService.searchCitizenConsents(COMPLETE_FISCAL_CODE))
+                .expectErrorMatches(error -> error instanceof ClientExceptionWithBody
+                        && "GENERIC_ERROR".equals(((ClientExceptionWithBody) error).getCode()))
                 .verify();
     }
 
@@ -412,6 +510,48 @@ class CitizenServiceTest {
         StepVerifier.create(citizenService.getCitizenInBloomFilter(FISCAL_CODE))
                 .expectNext(false)
                 .verifyComplete();
+    }
+
+    @Test
+    void getCitizenInBloomFilter_ThrottlingExhausted_Returns429() {
+        when(bloomFilterService.contains(FISCAL_CODE)).thenReturn(Mono.just(true));
+        when(citizenRepository.findByFiscalCode(FISCAL_CODE))
+                .thenReturn(Mono.error(new MongoException(16500, "RequestRateTooLarge")));
+
+        StepVerifier.create(citizenService.getCitizenInBloomFilter(FISCAL_CODE))
+                .expectErrorMatches(error -> error instanceof ClientExceptionWithBody response
+                        && response.getHttpStatus().value() == 429)
+                .verify();
+    }
+  
+    @Test
+    void searchByFiscalCode_UsesKeysetCursorAndBuildsNextPageMetadata() {
+        List<FiscalCodeSearchResult> fetched = List.of(
+                new FiscalCodeSearchResult("RSSMRA85T10A562S", 2),
+                new FiscalCodeSearchResult("RSSMRA86T10A562S", 1),
+                new FiscalCodeSearchResult("RSSMRA87T10A562S", 3));
+        when(citizenRepository.countByFiscalCodePrefixOrExact("RSSMRA")).thenReturn(Mono.just(25L));
+        when(citizenRepository.searchByFiscalCodePrefixOrExact("RSSMRA", null, 3)).thenReturn(Flux.fromIterable(fetched));
+
+        StepVerifier.create(citizenService.searchByFiscalCode("RSSMRA", null, 2))
+                .assertNext(response -> {
+                    assertEquals(2, response.content().size());
+                    assertEquals(2, response.pageSize());
+                    assertEquals(25, response.totalElements());
+                    assertEquals(13, response.totalPages());
+                    assertEquals("RSSMRA86T10A562S", response.nextCursor());
+                    assertTrue(response.hasNext());
+                })
+                .verifyComplete();
+    }
+
+    @Test
+    void searchByFiscalCode_RejectsInvalidCursorBeforeRepositoryAccess() {
+        StepVerifier.create(citizenService.searchByFiscalCode("RSSMRA", "invalid", 10))
+                .expectError()
+                .verify();
+
+        Mockito.verifyNoInteractions(citizenRepository);
     }
 }
 
