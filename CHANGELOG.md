@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.4](https://github.com/pagopa/emd-citizen/compare/v1.4.3...v1.4.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** bump the non-major-updates group across 1 directory with 11 updates ([#145](https://github.com/pagopa/emd-citizen/issues/145)) ([b61f549](https://github.com/pagopa/emd-citizen/commit/b61f54974e1c68373e60ecde4cde9e7c6bafcabd))
+
 ## [1.4.3](https://github.com/pagopa/emd-citizen/compare/v1.4.2...v1.4.3) (2026-11-20)
 
 
